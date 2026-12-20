@@ -6,10 +6,6 @@ on:
 permissions:
   contents: read
 
-env:
-  GOCACHE: /private/tmp/gds-harden-build
-  GOLANGCI_LINT_CACHE: /private/tmp/gds-harden-build/lint
-
 jobs:
   portable:
     runs-on: ${{ matrix.os }}
@@ -26,8 +22,6 @@ jobs:
           cache: false
       - name: Check module and formatting
         run: |
-          sudo mkdir -p "$GOCACHE"
-          sudo chown "$(id -u)" "$GOCACHE"
           go mod tidy -diff
           test -z "$(gofmt -l .)"
           go mod verify
@@ -58,8 +52,6 @@ jobs:
       - name: Prepare Linux SCTP
         run: |
           sudo modprobe sctp || test -d /proc/net/sctp
-          sudo mkdir -p "$GOCACHE"
-          sudo chown "$(id -u)" "$GOCACHE"
       - name: Exercise kernel restart, rollover and simultaneous close
         if: matrix.test == 'kernel'
         run: |
