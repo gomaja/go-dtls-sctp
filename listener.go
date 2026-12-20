@@ -7,6 +7,7 @@ package dtlssctp
 
 import (
 	"context"
+	"errors"
 	"net"
 	"time"
 
@@ -39,28 +40,34 @@ func (l *Listener) AcceptContext(ctx context.Context) (*Conn, error) {
 		return nil, ctx.Err()
 	}
 	defer func() { <-l.accept }()
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	stopped := make(chan struct{})
-	stop := context.AfterFunc(ctx, func() { _ = l.raw.SetDeadline(time.Now()); close(stopped) })
-	raw, err := l.raw.AcceptSCTP()
-	if !stop() {
-		<-stopped
-		_ = l.raw.SetDeadline(time.Time{})
-	}
-	if ctx.Err() != nil {
-		if raw != nil {
-			_ = raw.Abort()
+	for {
+		if err := ctx.Err(); err != nil {
+			return nil, err
 		}
-		return nil, ctx.Err()
+		stopped := make(chan struct{})
+		stop := context.AfterFunc(ctx, func() { _ = l.raw.SetDeadline(time.Now()); close(stopped) })
+		raw, err := l.raw.AcceptSCTP()
+		if !stop() {
+			<-stopped
+			_ = l.raw.SetDeadline(time.Time{})
+		}
+		if ctx.Err() != nil {
+			if raw != nil {
+				_ = raw.Abort()
+			}
+			return nil, ctx.Err()
+		}
+		if err != nil {
+			return nil, err
+		}
+		c, err := admit(linuxTransport{raw}, l.cfg, false)
+		if err != nil {
+			_ = raw.Abort()
+			if errors.Is(err, ErrInvalidConfig) {
+				return nil, err
+			}
+			continue
+		}
+		return c, nil
 	}
-	if err != nil {
-		return nil, err
-	}
-	c, err := admit(linuxTransport{raw}, l.cfg, false)
-	if err != nil {
-		_ = raw.Abort()
-	}
-	return c, err
 }

@@ -97,6 +97,44 @@ func TestKernelDial(t *testing.T) {
 	exercise(t, c, s)
 }
 
+func TestKernelAcceptSurvivesPeerClose(t *testing.T) {
+	ctx := kernelContext(t)
+	a, b := configs(t, false, false)
+	l, err := Listen("sctp4", loopback(), &b)
+	must(t, err)
+	defer func() { _ = l.Close() }()
+
+	// Connect and immediately close a plain SCTP peer so admit() observes
+	// a torn-down association on the accepted socket.
+	plainCfg := &sctp.Config{InitMsg: sctp.InitMsg{OutStreams: 2, MaxInStreams: 2}}
+	for range 3 {
+		if raw, dialErr := plainCfg.Dial(ctx, "sctp4", loopback(), l.Addr().(*sctp.Addr)); dialErr == nil {
+			_ = raw.Close()
+		}
+	}
+
+	type result struct {
+		conn *Conn
+		err  error
+	}
+	ready := make(chan result, 1)
+	go func() {
+		s, acceptErr := l.AcceptContext(ctx)
+		if acceptErr == nil {
+			acceptErr = s.HandshakeContext(ctx)
+		}
+		ready <- result{s, acceptErr}
+	}()
+	c, err := DialContext(ctx, "sctp4", loopback(), l.Addr().(*sctp.Addr), &a)
+	must(t, err)
+	defer func() { _ = c.Abort() }()
+	r := <-ready
+	must(t, r.err)
+	defer func() { _ = r.conn.Abort() }()
+	checkKernel(t, ctx, c)
+	checkKernel(t, ctx, r.conn)
+}
+
 func TestKernelAdopt(t *testing.T) {
 	ctx := kernelContext(t)
 	a, b := configs(t, true, false)
