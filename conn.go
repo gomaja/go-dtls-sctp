@@ -23,21 +23,23 @@ type result struct{ err error }
 
 // Conn owns one association. Methods may be used concurrently.
 type Conn struct {
-	raw          sctpTransport
-	cfg          Config
-	client, pr   bool
-	generation   uint64
-	keys         *auth.State
-	state        atomic.Pointer[ConnectionState]
-	stats        counters
-	events       chan Event
-	observerCtx  context.Context
-	stopObserver context.CancelFunc
+	raw            sctpTransport
+	cfg            Config
+	client, pr     bool
+	generation     uint64
+	keys           *auth.State
+	state          atomic.Pointer[ConnectionState]
+	stats          counters
+	events         chan Event
+	lifetime       context.Context
+	cancelLifetime context.CancelFunc
 
 	start                   sync.Once
 	ready, done, peerClosed chan struct{}
+	senderDry               chan struct{}
 	terminal                atomic.Pointer[result]
-	closing, peerClosing    atomic.Bool
+	closing                 atomic.Pointer[result] // writer fence and pending failure cause
+	peerClosing             atomic.Bool
 	incoming                inbox
 
 	// The handshake owns both epochs until it publishes ready. Afterwards
@@ -58,7 +60,7 @@ func (c *Conn) RemoteAddr() net.Addr                   { return c.raw.RemoteAddr
 func (c *Conn) LocalAddrs() ([]netip.AddrPort, error)  { return c.raw.LocalAddrs() }
 func (c *Conn) RemoteAddrs() ([]netip.AddrPort, error) { return c.raw.RemoteAddrs() }
 
-// No writer lock may precede the terminal fence (RFC 6083 §4.2).
+// Abort and restart must never wait for the writer (RFC 6083 §4.2).
 func (c *Conn) terminate(err error) error {
 	if !c.terminal.CompareAndSwap(nil, &result{err}) {
 		return nil
@@ -68,9 +70,7 @@ func (c *Conn) terminate(err error) error {
 		c.emit(Event{Kind: EventRestart, Err: ErrAssociationRestart})
 	}
 	c.emit(Event{Kind: EventClosed})
-	if c.stopObserver != nil {
-		c.stopObserver()
-	}
+	c.cancelLifetime()
 	c.tx.Store(nil)
 	c.rx.Store(nil)
 	if err == nil {
@@ -139,13 +139,14 @@ func (c *Conn) seal(typ uint8, p []byte) ([]byte, error) {
 	if h.Epoch != 0 && a == nil {
 		return nil, c.check(ErrKeyExhausted)
 	}
-	if a != nil {
-		p, err = a.Seal(nil, h.Epoch, h.Sequence, typ, h.Version, p)
-		if err != nil {
-			return nil, err
-		}
+	if a == nil {
+		return h.Marshal(p)
 	}
-	return h.Marshal(p)
+	buf, err := h.Buffer()
+	if err != nil {
+		return nil, err
+	}
+	return a.Seal(buf, h.Epoch, h.Sequence, typ, h.Version, p)
 }
 
 func (c *Conn) send(ctx context.Context, typ uint8, m Message) error {
@@ -167,6 +168,16 @@ func (c *Conn) control(ctx context.Context, typ uint8, p []byte) error {
 	return c.send(ctx, typ, Message{Payload: p, PPID: c.cfg.ControlPPID})
 }
 
+func (c *Conn) writeClosed() error {
+	if r := c.closing.Load(); r != nil {
+		return c.check(r.err)
+	}
+	if c.peerClosing.Load() {
+		return c.check(net.ErrClosed)
+	}
+	return nil
+}
+
 // WriteMessage sends one reliable SCTP message using the indicated metadata.
 func (c *Conn) WriteMessage(ctx context.Context, m Message) error {
 	if len(m.Payload) > MaxPlaintext {
@@ -178,8 +189,8 @@ func (c *Conn) WriteMessage(ctx context.Context, m Message) error {
 	if m.Stream >= c.state.Load().OutStreams {
 		return ErrInvalidStream
 	}
-	if c.closing.Load() || c.peerClosing.Load() {
-		return net.ErrClosed
+	if err := c.writeClosed(); err != nil {
+		return err
 	}
 	if err := c.HandshakeContext(ctx); err != nil {
 		return err
@@ -188,8 +199,8 @@ func (c *Conn) WriteMessage(ctx context.Context, m Message) error {
 		return err
 	}
 	defer c.unlock()
-	if c.closing.Load() || c.peerClosing.Load() {
-		return c.check(net.ErrClosed)
+	if err := c.writeClosed(); err != nil {
+		return err
 	}
 	if err := c.send(ctx, record.ApplicationData, m); err != nil {
 		return &OpError{"write", "OPEN", err}

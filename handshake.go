@@ -39,29 +39,36 @@ type exchange struct {
 // HandshakeContext initiates the handshake once. The first caller controls
 // its lifetime. Later callers may independently stop waiting.
 func (c *Conn) HandshakeContext(ctx context.Context) error {
-	if err := c.check(nil); err != nil {
-		return err
-	}
-	c.start.Do(func() {
-		if c.events != nil {
-			go c.observe()
+	err := c.check(nil)
+	if err == nil {
+		c.start.Do(func() {
+			if c.events != nil {
+				go c.observe()
+			}
+			go c.pump()
+			go c.handshake(ctx)
+		})
+		select {
+		case <-c.ready:
+		case <-c.done:
+		case <-ctx.Done():
+			return ctx.Err()
 		}
-		go c.pump()
-		go c.handshake(ctx)
-	})
-	select {
-	case <-c.ready:
-		return c.check(nil)
-	case <-c.done:
-		return c.check(nil)
-	case <-ctx.Done():
-		return ctx.Err()
+		err = c.check(nil)
 	}
+	// An orderly close can finish before a successful handshake waiter
+	// wakes up. DialContext must still return the authenticated backlog.
+	if err != nil && c.graceful() && c.state.Load().HandshakeComplete {
+		return nil
+	}
+	return err
 }
 
 func (c *Conn) handshake(parent context.Context) {
 	ctx, cancel := context.WithTimeout(parent, c.cfg.HandshakeTimeout)
 	defer cancel()
+	stopAbort := context.AfterFunc(c.lifetime, cancel)
+	defer stopAbort()
 	stop := context.AfterFunc(ctx, func() { _ = c.terminate(&OpError{"handshake", "NEGOTIATING", ctx.Err()}) })
 	defer stop()
 	c.emit(Event{Kind: EventHandshakeStart})
@@ -88,7 +95,15 @@ func (c *Conn) handshake(parent context.Context) {
 		err = x.authorize()
 	}
 	if err = c.check(err); err != nil {
-		c.fail(&OpError{"handshake", "NEGOTIATING", err})
+		err = &OpError{"handshake", "NEGOTIATING", err}
+		// RFC 6083 §§4.7–4.8. Once CCS is on the wire, the old
+		// epoch cannot carry even a fatal alert.
+		if c.keys.CCSSent() && c.tx.Load() == nil {
+			c.stats.protocol.Add(1)
+			_ = c.terminate(err)
+			return
+		}
+		c.fail(err)
 		return
 	}
 	if !stop() || ctx.Err() != nil {

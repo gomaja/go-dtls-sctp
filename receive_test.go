@@ -13,6 +13,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	hs "github.com/gomaja/go-dtls-sctp/internal/handshake"
 	"github.com/gomaja/go-dtls-sctp/internal/record"
 	"github.com/gomaja/go-sctp"
 )
@@ -50,7 +51,7 @@ func TestRestartDrain(t *testing.T) {
 			if tc.typ == 0 {
 				_, err = r.read(false)
 			} else {
-				_, err = r.drain(packet{h: record.Header{Type: tc.typ}})
+				err = r.drain(packet{h: record.Header{Type: tc.typ}})
 			}
 			if !errors.Is(err, tc.want) || errors.Is(err, ErrTruncated) {
 				t.Fatalf("got %v, want %v", err, tc.want)
@@ -284,9 +285,192 @@ func TestOneMessageCloseBatch(t *testing.T) {
 		p.input <- frame{b: raw, info: sctp.MsgInfo{HasRcv: true}}
 	}
 	r := receiver{c: c}
-	batch, err := r.drain(packet{h: record.Header{Type: record.ChangeCipherSpec}})
+	err := r.drain(packet{h: record.Header{Type: record.ChangeCipherSpec}})
 	must(t, err)
-	if len(batch) != 2 {
-		t.Fatal(len(batch))
+	if len(c.incoming.packets) != 3 {
+		t.Fatal(len(c.incoming.packets))
+	}
+}
+
+func TestPartialDrainAcrossEAGAIN(t *testing.T) {
+	for _, typ := range []uint8{record.Alert, record.ChangeCipherSpec} {
+		synctest.Test(t, func(t *testing.T) {
+			a, b := configs(t, false, false)
+			c, _, p, _ := pair(t, a, b)
+			h := record.Header{Type: record.ApplicationData, Epoch: 1, Version: VersionDTLS12, Length: 24}
+			raw, err := h.Marshal(make([]byte, h.Length))
+			must(t, err)
+			info := sctp.MsgInfo{HasRcv: true, Rcv: sctp.RcvInfo{Stream: 1, PPID: 0x12345678}}
+			p.input <- frame{b: raw[:7], info: info, more: true}
+			r := receiver{c: c}
+			done := make(chan struct{})
+			go func() {
+				err = r.drain(packet{h: record.Header{Type: typ}})
+				close(done)
+			}()
+			synctest.Wait()
+			select {
+			case <-done:
+				t.Fatalf("type %d published a boundary before EOR: %v", typ, err)
+			default:
+			}
+			p.input <- notice(sctp.EventAssocChange, uint16(sctp.AssocCommUp))
+			p.input <- frame{b: raw[7:], info: info}
+			<-done
+			must(t, err)
+			batch := c.incoming.packets
+			if len(batch) != 2 || batch[0].boundary || !batch[1].boundary || batch[1].h != h || batch[1].msg.PPID != info.Rcv.PPID || r.used != 0 {
+				t.Fatalf("type %d: incomplete drain %+v", typ, batch)
+			}
+		})
+	}
+}
+
+func TestPartialDrainDeadline(t *testing.T) {
+	for _, typ := range []uint8{record.Alert, record.ChangeCipherSpec} {
+		synctest.Test(t, func(t *testing.T) {
+			a, b := configs(t, false, false)
+			c, _, p, _ := pair(t, a, b)
+			p.input <- frame{b: []byte{record.ApplicationData}, info: sctp.MsgInfo{HasRcv: true}, more: true}
+			r := receiver{c: c}
+			want := a.ShutdownTimeout
+			if typ == record.ChangeCipherSpec {
+				want = a.HandshakeTimeout
+			}
+			start := time.Now()
+			err := r.drain(packet{h: record.Header{Type: typ}})
+			if !p.aborted.Load() {
+				t.Fatal("drain left the association open")
+			}
+			if _, readErr := c.ReadMessage(t.Context()); !errors.Is(readErr, ErrTruncated) || errors.Is(readErr, context.DeadlineExceeded) {
+				t.Fatalf("read after drain timeout: %v", readErr)
+			}
+			if !errors.Is(err, ErrTruncated) || errors.Is(err, context.DeadlineExceeded) || time.Since(start) != want {
+				t.Fatalf("type %d: %v after %v, want deadline at %v", typ, err, time.Since(start), want)
+			}
+		})
+	}
+}
+
+func TestSenderDryEventRequiresSuccess(t *testing.T) {
+	for _, mode := range []string{"success", "failure", "restart"} {
+		t.Run(mode, func(t *testing.T) {
+			a, b := configs(t, false, false)
+			c, _, p, _ := pair(t, a, b)
+			c.events = make(chan Event, 8)
+			p.active.Store(1)
+			var cause error
+			if mode == "failure" {
+				cause = sctp.ErrDrainUncertain
+			}
+			if mode == "restart" {
+				p.gen.Add(1)
+			}
+			bar := barrier{dryFailure{p, cause}, c}
+			err := bar.WaitSenderDry(t.Context())
+			if (err == nil) != (mode == "success") {
+				t.Fatal(err)
+			}
+			var dry int
+			for len(c.events) > 0 {
+				if (<-c.events).Kind == EventSenderDry {
+					dry++
+				}
+			}
+			if dry > 1 || (dry == 1) != (mode == "success") {
+				t.Fatalf("got %d sender-dry events", dry)
+			}
+		})
+	}
+}
+
+// Deliver stream zero ahead of a message already in flight on stream one.
+// Queue the split message before the pump starts draining the peer alert.
+type reorderedClose struct {
+	*pipe
+	data chan frame
+}
+
+func (p reorderedClose) RecvMsg(b []byte) (int, sctp.MsgInfo, error) {
+	n, info, err := p.pipe.RecvMsg(b)
+	if n > 0 && b[0] == record.Alert && len(p.data) > 0 {
+		f := <-p.data
+		p.input <- frame{b: f.b[:7], info: f.info, more: true}
+		p.input <- frame{err: syscall.EAGAIN}
+		p.input <- frame{b: f.b[7:], info: f.info}
+	}
+	return n, info, err
+}
+
+func TestCloseDeliversPartialPlaintextBeforeEOF(t *testing.T) {
+	a, b := configs(t, false, false)
+	c, s, x, y := pair(t, a, b)
+	p := reorderedClose{y, make(chan frame, 1)}
+	s.raw = p
+	x.hook = func(f frame) bool {
+		if f.b[0] != record.ApplicationData {
+			return false
+		}
+		p.data <- f
+		return true
+	}
+	connect(t, c, s)
+	must(t, c.WriteMessage(t.Context(), Message{Payload: []byte("last"), Stream: 1, PPID: 0x89abcdef}))
+	must(t, c.Close())
+	must(t, s.Close())
+	m, err := s.ReadMessage(t.Context())
+	must(t, err)
+	if string(m.Payload) != "last" || m.Stream != 1 || m.PPID != 0x89abcdef {
+		t.Fatal(m)
+	}
+	if _, err = s.ReadMessage(t.Context()); err != io.EOF {
+		t.Fatal(err)
+	}
+}
+
+// Script the transport tail before the pump can start its first nonblocking read.
+type alertTail struct {
+	*pipe
+	tail []frame
+}
+
+func (p alertTail) RecvMsg(b []byte) (int, sctp.MsgInfo, error) {
+	n, info, err := p.pipe.RecvMsg(b)
+	if n > 0 && b[0] == record.Alert {
+		for _, f := range p.tail {
+			p.input <- f
+		}
+	}
+	return n, info, err
+}
+
+func TestFatalAlertBeforeDrainFailure(t *testing.T) {
+	partial := frame{b: []byte{record.ApplicationData}, info: sctp.MsgInfo{HasRcv: true}, more: true}
+	abort := frame{err: syscall.ECONNRESET}
+	for _, tc := range []struct {
+		name string
+		tail []frame
+	}{
+		{"queued-abort", []frame{abort}},
+		{"comm-lost", []frame{notice(sctp.EventAssocChange, uint16(sctp.AssocCommLost))}},
+		{"partial-abort", []frame{partial, {err: syscall.EAGAIN}, abort}},
+		{"partial-silence", []frame{partial}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				a, b := configs(t, false, false)
+				c, s, _, y := pair(t, a, b)
+				s.raw = alertTail{y, tc.tail}
+				connect(t, c, s)
+				start := time.Now()
+				must(t, c.alert(hs.Alert{Level: hs.Fatal, Description: hs.DecodeError}))
+				_, err := s.ReadMessage(t.Context())
+				var alert *AlertError
+				if !errors.As(err, &alert) || !alert.Remote || alert.Level != hs.Fatal || alert.Description != hs.DecodeError || time.Since(start) != 0 {
+					t.Fatalf("received %v after %v", err, time.Since(start))
+				}
+				<-s.incoming.done
+			})
+		})
 	}
 }

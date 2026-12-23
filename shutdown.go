@@ -89,14 +89,14 @@ func (c *Conn) decline(f *hs.Flight, request *record.Reassembler, p []byte) erro
 		if err != nil {
 			return ErrMalformedRecord
 		}
-		if !ok || c.closing.Load() {
+		if !ok || c.closing.Load() != nil {
 			continue
 		}
 		err = c.alert(a)
 		switch {
 		case errors.Is(err, ErrKeyExhausted):
 			c.startClose(context.Background())
-		case errors.Is(err, net.ErrClosed) && c.closing.Load():
+		case errors.Is(err, net.ErrClosed) && c.closing.Load() != nil:
 			continue
 		case err != nil:
 			return err
@@ -116,7 +116,7 @@ func (c *Conn) alert(a hs.Alert) error {
 		return err
 	}
 	defer c.unlock()
-	if c.closing.Load() {
+	if c.closing.Load() != nil {
 		return net.ErrClosed
 	}
 	return c.control(ctx, record.Alert, p)
@@ -128,11 +128,15 @@ func (c *Conn) fail(err error) {
 	}
 	c.stats.protocol.Add(1)
 	var remote *AlertError
-	if !c.closing.Load() && !errors.As(err, &remote) && !errors.Is(err, ErrTruncated) &&
+	// Fence new and queued application writes before waiting for the
+	// current writer. A concurrent graceful close already owns this fence.
+	if c.closing.CompareAndSwap(nil, &result{err}) && !errors.As(err, &remote) && !errors.Is(err, ErrTruncated) &&
 		!errors.Is(err, ErrAssociationRestart) && !errors.Is(err, context.Canceled) &&
 		!errors.Is(err, context.DeadlineExceeded) {
 		code := uint8(hs.HandshakeFailure)
 		switch {
+		case errors.Is(err, hs.ErrProtocolVersion):
+			code = hs.ProtocolVersion
 		case errors.Is(err, ErrUnsupportedExtension):
 			code = hs.UnsupportedExtension
 		case errors.Is(err, cipher.ErrAuthentication):
@@ -150,9 +154,43 @@ func (c *Conn) fail(err error) {
 		case errors.As(err, new(x509.CertificateInvalidError)), errors.As(err, new(x509.HostnameError)):
 			code = hs.BadCertificate
 		}
-		_ = c.alert(hs.Alert{Level: hs.Fatal, Description: code})
+		ctx, cancel := context.WithTimeout(context.Background(), min(c.cfg.ShutdownTimeout, time.Second))
+		defer cancel()
+		if c.lock(ctx) == nil {
+			defer c.unlock() // Retain ownership through terminate, even on send failure.
+			c.sendFatal(ctx, code)
+		}
 	}
 	_ = c.terminate(err)
+}
+
+// RFC 6458 §6.1.9. Subscribe after queuing the alert so even an
+// already dry sender produces a notification. A stale event from an
+// adopted socket cannot prove delivery, so verify under the barrier.
+func (c *Conn) sendFatal(ctx context.Context, code uint8) {
+	b, err := c.barrier(ctx)
+	if err != nil {
+		return
+	}
+	defer func() { _ = b.Release() }()
+	raw, err := c.seal(record.Alert, []byte{hs.Fatal, code})
+	if err != nil {
+		return
+	}
+	if _, err = b.SendControl(ctx, raw); err != nil {
+		return
+	}
+	if t, ok := c.raw.(interface{ subscribeSenderDry() error }); ok && t.subscribeSenderDry() == nil {
+		select {
+		case <-c.senderDry:
+		case <-c.incoming.done: // The pump can no longer deliver notifications.
+		case <-c.done:
+			return
+		case <-ctx.Done():
+			return
+		}
+	}
+	_ = b.WaitSenderDry(ctx)
 }
 
 func (c *Conn) Close() error { return c.CloseContext(context.Background()) }
@@ -173,7 +211,7 @@ func (c *Conn) CloseContext(ctx context.Context) error {
 }
 
 func (c *Conn) startClose(parent context.Context) {
-	if !c.closing.CompareAndSwap(false, true) {
+	if !c.closing.CompareAndSwap(nil, &result{net.ErrClosed}) {
 		return
 	}
 	c.emit(Event{Kind: EventClosing})

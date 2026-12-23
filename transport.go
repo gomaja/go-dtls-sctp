@@ -116,7 +116,7 @@ func admit(t sctpTransport, cfg Config, client bool) (conn *Conn, err error) {
 		raw: t, cfg: cfg, client: client, pr: a.PartialReliability,
 		keys: keys, writer: writer, generation: gen,
 		done: make(chan struct{}), ready: make(chan struct{}),
-		peerClosed: make(chan struct{}), write: make(chan struct{}, 1),
+		senderDry: make(chan struct{}, 1), peerClosed: make(chan struct{}), write: make(chan struct{}, 1),
 		incoming:  inbox{wake: make(chan struct{}, 1), done: make(chan struct{})},
 		available: make(chan struct{}),
 	}
@@ -124,8 +124,8 @@ func admit(t sctpTransport, cfg Config, client bool) (conn *Conn, err error) {
 		InStreams: status.InStreams, OutStreams: status.OutStreams,
 		InteropPolicy: cfg.InteropPolicy, RestartGeneration: gen,
 	})
+	c.lifetime, c.cancelLifetime = context.WithCancel(context.Background())
 	if cfg.Observer != nil || cfg.ObserverContext != nil || cfg.Logger != nil {
-		c.observerCtx, c.stopObserver = context.WithCancel(context.Background())
 		c.events = make(chan Event, 32)
 	}
 	return c, nil
@@ -182,8 +182,11 @@ func (b *barrier) WaitSenderDry(ctx context.Context) error {
 	start := time.Now()
 	err := b.sendBarrier.WaitSenderDry(ctx)
 	b.c.stats.waitTime.Add(int64(time.Since(start)))
+	if err = b.c.check(err); err != nil {
+		return err
+	}
 	b.c.emit(Event{Kind: EventSenderDry})
-	return b.c.check(err)
+	return nil
 }
 
 func (b *barrier) SendControl(ctx context.Context, p []byte) (int, error) {

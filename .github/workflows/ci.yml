@@ -33,6 +33,15 @@ jobs:
           go test -race -count=1 ./...
           go vet ./...
           GOOS=linux go vet ./...
+      - name: Fuzz receive, epoch transitions and codecs
+        if: runner.os == 'Linux'
+        run: |
+          for pkg in . ./internal/record ./internal/handshake; do
+            targets=$(go test -list '^Fuzz' "$pkg" | grep '^Fuzz')
+            for target in $targets; do
+              go test "$pkg" -run '^$' -fuzz "^${target}$" -fuzztime=5s -parallel=2
+            done
+          done
 
   linux-sctp:
     runs-on: ubuntu-24.04
@@ -56,13 +65,21 @@ jobs:
         if: matrix.test == 'kernel'
         run: |
           CGO_ENABLED=0 go test -c -o "$RUNNER_TEMP/kernel.test" .
+          CGO_ENABLED=1 go test -race -c -o "$RUNNER_TEMP/kernel-race.test" .
           docker build -t kernel-test - <<'DOCKER'
           FROM ubuntu:24.04
-          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y iptables tcpdump tshark
+          RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y iptables tcpdump tshark python3 iproute2 ethtool
           DOCKER
           docker run --rm -i --privileged --network none --sysctl net.sctp.auth_enable=1 \
             -e DTLSSCTP_KERNEL=1 -e DTLSSCTP_RESTART=1 \
-            -v "$RUNNER_TEMP/kernel.test:/kernel.test:ro" kernel-test bash -euo pipefail -s <<'CHECK'
+            -v "$RUNNER_TEMP/kernel.test:/kernel.test:ro" \
+            -v "$RUNNER_TEMP/kernel-race.test:/kernel-race.test:ro" \
+            -v "$PWD/.github/scripts/check-sctp.py:/check-sctp.py:ro" kernel-test bash -euo pipefail -s <<'CHECK'
+          # Exercise SCTP fragmentation. Disable SCTP segmentation offload
+          # so tcpdump sees each packet with its own AUTH chunk.
+          ip link set lo mtu 1500
+          ethtool -K lo tx-sctp-segmentation off
+          touch /tmp/capture.log
           tcpdump -U -i lo -s 0 -w /tmp/dial.pcap 'ip proto 132' 2>/tmp/capture.log &
           pid=$!
           for _ in {1..100}; do
@@ -75,20 +92,9 @@ jobs:
           sleep 1
           kill -INT "$pid"
           wait "$pid"
-          # Both senders must use bootstrap for CCS and key 1 for Finished,
-          # application data and close_notify. Check actual SCTP AUTH fields.
-          check_both() {
-            local filter=$1
-            tshark -n -r /tmp/dial.pcap -Y "$filter" -T fields -e sctp.srcport | sort -u > /tmp/ports
-            test "$(wc -l < /tmp/ports)" -eq 2
-          }
-          control='sctp.data_sid == 0 && sctp.data_u_bit == 0 && sctp.data_payload_proto_id == 47'
-          check_both "$control && sctp.shared_key_id == 0 && frame contains 14:fe:fd:00:00"
-          check_both "$control && sctp.shared_key_id == 1 && frame contains 16:fe:fd:00:01:00:00:00:00:00:00:00:30"
-          check_both "$control && sctp.shared_key_id == 1 && frame contains 15:fe:fd:00:01"
-          tshark -n -r /tmp/dial.pcap -Y 'sctp.shared_key_id == 1 && sctp.data_sid == 1 && frame contains 17:fe:fd:00:01' -T fields -e sctp.srcport > /tmp/data
-          test -s /tmp/data
-          /kernel.test -test.v -test.run '^TestKernel(Dial|Adopt|Restart|RestartRollover)$' -test.count=3 -test.timeout=180s
+          tshark -n -r /tmp/dial.pcap -T jsonraw -j frame | python3 /check-sctp.py
+          /kernel.test -test.v -test.run '^TestKernel' -test.count=3 -test.timeout=180s
+          /kernel-race.test -test.v -test.run '^TestKernel' -test.count=1 -test.timeout=180s
           CHECK
       - name: Run OpenSSL 3.5.10 and Go interoperability matrix
         if: matrix.test == 'openssl'

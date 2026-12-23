@@ -76,10 +76,10 @@ func (c *Conn) observe() {
 
 func (c *Conn) deliver(e Event) {
 	if l := c.cfg.Logger; l != nil {
-		l.DebugContext(c.observerCtx, "dtlssctp", "event", e.Kind, "epoch", e.Epoch, "bytes", e.Bytes, "stream", e.Stream, "auth_known", e.AuthKnown, "auth_key_id", e.AuthKeyID)
+		l.DebugContext(c.lifetime, "dtlssctp", "event", e.Kind, "epoch", e.Epoch, "bytes", e.Bytes, "stream", e.Stream, "auth_known", e.AuthKnown, "auth_key_id", e.AuthKeyID)
 	}
 	if o := c.cfg.ObserverContext; o != nil {
-		o.ObserveContext(c.observerCtx, e)
+		o.ObserveContext(c.lifetime, e)
 	} else if o := c.cfg.Observer; o != nil {
 		o.Observe(e)
 	}

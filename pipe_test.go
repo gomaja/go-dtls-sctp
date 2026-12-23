@@ -37,6 +37,8 @@ func must(t testing.TB, err error) {
 	}
 }
 
+const testControlPPID = 0x10203040
+
 func configs(t testing.TB, rsaKey, large bool) (Config, Config) {
 	t.Helper()
 	var k crypto.Signer
@@ -57,11 +59,12 @@ func configs(t testing.TB, rsaKey, large bool) (Config, Config) {
 	must(t, err)
 	pool := x509.NewCertPool()
 	pool.AddCert(leaf)
-	cfg := Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}, RootCAs: pool, ClientCAs: pool, ServerName: "peer.test", ControlPPID: 47, HandshakeTimeout: 5 * time.Second, ShutdownTimeout: 2 * time.Second}
+	cfg := Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: k}}, RootCAs: pool, ClientCAs: pool, ServerName: "peer.test", ControlPPID: testControlPPID, HandshakeTimeout: 5 * time.Second, ShutdownTimeout: 2 * time.Second}
 	return cfg, cfg
 }
 
 type frame struct {
+	more bool
 	b    []byte
 	info sctp.MsgInfo
 	err  error
@@ -159,7 +162,7 @@ func (p *pipe) read(b []byte, try bool) (int, sctp.MsgInfo, error) {
 	n := copy(b, p.current.b[:min(317, len(p.current.b))])
 	p.current.b = p.current.b[n:]
 	i := p.current.info
-	i.EOR = len(p.current.b) == 0
+	i.EOR = len(p.current.b) == 0 && !p.current.more
 	return n, i, nil
 }
 
@@ -168,7 +171,7 @@ func (p *pipe) SendMsgContext(ctx context.Context, b []byte, o sctp.SendOptions)
 	if err != nil {
 		return 0, err
 	}
-	if h.Type != record.ApplicationData && (o.Info.Stream != 0 || o.Info.Flags != 0) || o.PR == nil || o.PR.Policy != sctp.PRNone || o.Info.PPID != 47 {
+	if h.Type != record.ApplicationData && (o.Info.Stream != 0 || o.Info.Flags != 0 || o.Info.PPID != testControlPPID) || o.PR == nil || o.PR.Policy != sctp.PRNone {
 		return 0, ErrUnexpectedMessage
 	}
 	if h.Epoch != uint16(p.active.Load()) || h.Type == record.ChangeCipherSpec && (!p.reserved.Load() || p.waits.Load() == 0) {

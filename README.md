@@ -44,7 +44,7 @@ On the server, call `Listen("sctp4", local, cfg)` with `Certificates` or `GetCer
 
 ## Messages and lifetime
 
-- Each call carries one message of 0 through 16,384 bytes. Larger messages fail with `ErrMessageTooLarge`. Choose a stream below `ConnectionState().OutStreams`. The PPID uses host byte order. Set the application's control PPID explicitly when needed.
+- Each call carries one message of 0 through 16,384 bytes. Larger messages fail with `ErrMessageTooLarge`. Choose a stream below `ConnectionState().OutStreams`. Stream counts are fixed at admission. The profile disables stream additions on new and adopted sockets (RFC 6525 §6.3.1). The PPID uses host byte order. Set the application's control PPID explicitly when needed.
 - `ReadMessage(ctx)` returns an owned payload and the stream, PPID and unordered flag. SCTP may deliver across streams in any order. All sends are reliable.
 - `LocalAddrs` and `RemoteAddrs` query the address sets. Use the verified certificate identity to authorize a peer. Certificate objects in snapshots are read-only.
 - `CloseContext` fences writes, exchanges protected close notifications and closes SCTP. Queued plaintext remains readable before EOF. A missing peer alert gives `ErrTruncated`. A restart gives `ErrAssociationRestart` and aborts the connection. Reconnect with a new association.
@@ -52,7 +52,7 @@ On the server, call `Listen("sctp4", local, cfg)` with `Certificates` or `GetCer
 
 ## Policy and diagnostics
 
-`InteropDefault` is the zero value. It switches the sender before Finished and retires bootstrap key zero as soon as both sides of the transition complete. `InteropOpenSSLCompat` names the same behavior. `InteropStrict` requires a trustworthy incoming AUTH key ID and fails admission on Linux with `ErrAuthKeyUnavailable`. See [security boundaries](SECURITY.md) and [standards](STANDARDS.md).
+`InteropDefault` is the zero value. It switches the sender before Finished and retires bootstrap key zero as soon as both sides of the transition complete. `InteropOpenSSLCompat` names the same behavior. `InteropStrict` requires a trustworthy incoming AUTH key ID and fails at `Listen` or association admission on Linux with `ErrAuthKeyUnavailable`. See [security boundaries](SECURITY.md) and [standards](STANDARDS.md).
 
 Use `GetCertificate` and `GetClientCertificateContext` for rotation. The context-aware client callback takes precedence over `GetClientCertificate`. Use its first argument for cancellation. Go keeps the context field of `tls.CertificateRequestInfo` private, so the request's `Context()` returns nil in both callbacks.
 

@@ -47,7 +47,9 @@ func aad(epoch uint16, seq uint64, typ uint8, version uint16, n int) (b [13]byte
 	return b
 }
 
-// Seal appends to dst. Each (key, epoch, sequence) is single-use
+// Seal appends to dst. To reuse plaintext storage, pass plain[:0] as
+// dst. Otherwise its spare capacity must not overlap plain.
+// Each (key, epoch, sequence) is single-use
 // (RFC 5288 §§3, 6.1, Errata 4694).
 func (a *RecordAEAD) Seal(dst []byte, epoch uint16, seq uint64, typ uint8, version uint16, plain []byte) ([]byte, error) {
 	if seq > record.MaxSequence || len(plain) > record.MaxPlaintext {
@@ -57,17 +59,39 @@ func (a *RecordAEAD) Seal(dst []byte, epoch uint16, seq uint64, typ uint8, versi
 	var nonce [12]byte
 	copy(nonce[:], a.iv[:])
 	copy(nonce[4:], ad[:8])
-	// Stage plaintext before writing the prefix so dst may reuse its storage.
-	start := len(dst)
-	dst = slices.Grow(dst, len(plain)+Overhead)[:start+len(plain)+Overhead]
-	copy(dst[start+8:], plain)
-	copy(dst[start:], nonce[4:])
-	return a.gcm.Seal(dst[:start+8], nonce[:], dst[start+8:start+8+len(plain)], ad[:]), nil
+	dst = slices.Grow(dst, len(plain)+Overhead)
+	// Only the in-place form needs to move the plaintext past the
+	// explicit nonce. A fresh record buffer seals from the caller directly.
+	out := dst[len(dst):cap(dst)]
+	if len(plain) != 0 && &out[0] == &plain[0] {
+		copy(out[8:], plain)
+		plain = out[8 : 8+len(plain)]
+	}
+	dst = append(dst, nonce[4:]...)
+	return a.gcm.Seal(dst, nonce[:], plain, ad[:]), nil
 }
 
 // Open uses the peer's explicit nonce (RFC 5288 §3). It appends only
 // authenticated plaintext, leaving dst intact on failure.
 func (a *RecordAEAD) Open(dst []byte, epoch uint16, seq uint64, typ uint8, version uint16, fragment []byte) ([]byte, error) {
+	plain, err := a.open(nil, epoch, seq, typ, version, fragment)
+	if err != nil || dst == nil {
+		return plain, err
+	}
+	defer clear(plain)
+	return append(dst, plain...), nil
+}
+
+// OpenInPlace consumes an owned fragment, even on authentication failure.
+// crypto/cipher.AEAD.Open permits exact overlap with the ciphertext.
+func (a *RecordAEAD) OpenInPlace(h record.Header, fragment []byte) ([]byte, error) {
+	if len(fragment) < Overhead {
+		return nil, ErrAuthentication
+	}
+	return a.open(fragment[8:8], h.Epoch, h.Sequence, h.Type, h.Version, fragment)
+}
+
+func (a *RecordAEAD) open(dst []byte, epoch uint16, seq uint64, typ uint8, version uint16, fragment []byte) ([]byte, error) {
 	if seq > record.MaxSequence || len(fragment) < Overhead || len(fragment) > record.MaxPlaintext+Overhead {
 		return nil, ErrAuthentication
 	}
@@ -75,13 +99,9 @@ func (a *RecordAEAD) Open(dst []byte, epoch uint16, seq uint64, typ uint8, versi
 	var nonce [12]byte
 	copy(nonce[:], a.iv[:])
 	copy(nonce[4:], fragment[:8])
-	plain, err := a.gcm.Open(nil, nonce[:], fragment[8:], ad[:])
+	plain, err := a.gcm.Open(dst, nonce[:], fragment[8:], ad[:])
 	if err != nil {
 		return nil, ErrAuthentication
 	}
-	if dst == nil {
-		return plain, nil
-	}
-	defer clear(plain)
-	return append(dst, plain...), nil
+	return slices.Clip(plain), nil
 }
