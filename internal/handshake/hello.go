@@ -69,17 +69,32 @@ func (c ClientHello) Marshal() ([]byte, error) {
 	return w.result()
 }
 
+// Check the negotiated field independently of the record framing.
+// RFC 9846 Appendices E.1 and E.2 (verified Erratum 9040).
+func helloVersion(r *reader) error {
+	v := r.num(2)
+	if r.bad {
+		return ErrDecode
+	}
+	if v != record.VersionDTLS12 {
+		return ErrProtocolVersion
+	}
+	return nil
+}
+
 func ParseClientHello(b []byte) (ClientHello, error) {
 	var c ClientHello
 	r := reader{b: b}
-	version := r.num(2)
+	if err := helloVersion(&r); err != nil {
+		return ClientHello{}, err
+	}
 	copy(c.Random[:], r.take(32))
 	session := r.vec(1)
 	c.Cookie = r.vec(1)
 	c.Suites = parseCodes[uint16](r.vec(2))
 	compression := r.vec(1)
 	m, err := ParseExtensions(r.vec(2))
-	if !r.done() || err != nil || version != record.VersionDTLS12 || len(session) > 32 || len(c.Suites) == 0 || !slices.Contains(compression, 0) {
+	if !r.done() || err != nil || len(session) > 32 || len(c.Suites) == 0 || !slices.Contains(compression, 0) {
 		return ClientHello{}, ErrDecode
 	}
 	if err = c.parseExtensions(m, slices.Contains(c.Suites, EmptyRenegotiationInfoSCSV)); err != nil {
@@ -197,13 +212,15 @@ func (s ServerHello) Marshal(offer ClientHello) ([]byte, error) {
 func ParseServerHello(b []byte, offer ClientHello) (ServerHello, error) {
 	var s ServerHello
 	r := reader{b: b}
-	version := r.num(2)
+	if err := helloVersion(&r); err != nil {
+		return ServerHello{}, err
+	}
 	copy(s.Random[:], r.take(32))
 	session := r.vec(1)
 	s.Suite = uint16(r.num(2))
 	compression := r.num(1)
 	m, err := ParseExtensions(r.vec(2))
-	if !r.done() || err != nil || version != record.VersionDTLS12 || len(session) > 32 || compression != 0 {
+	if !r.done() || err != nil || len(session) > 32 || compression != 0 {
 		return ServerHello{}, ErrDecode
 	}
 	if _, ok := cipher.Lookup(s.Suite); !ok || !slices.Contains(offer.Suites, s.Suite) {

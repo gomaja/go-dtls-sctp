@@ -18,6 +18,7 @@ import (
 	"testing"
 	"time"
 
+	hs "github.com/gomaja/go-dtls-sctp/internal/handshake"
 	"github.com/gomaja/go-sctp"
 )
 
@@ -89,6 +90,70 @@ func checkKernel(t *testing.T, ctx context.Context, c *Conn) {
 	}
 }
 
+func TestKernelStrictListener(t *testing.T) {
+	kernelContext(t)
+	_, cfg := configs(t, false, false)
+	cfg.InteropPolicy = InteropStrict
+	l, err := Listen("sctp4", loopback(), &cfg)
+	if l != nil {
+		_ = l.Close()
+		t.Fatal("strict listener opened without AUTH attribution")
+	}
+	if !errors.Is(err, ErrAuthKeyUnavailable) {
+		t.Fatal(err)
+	}
+}
+
+func TestKernelFixedStreams(t *testing.T) {
+	ctx := kernelContext(t)
+	_, cfg := configs(t, false, false)
+	mask := sctp.EnableChangeAssocReq | sctp.EnableResetStreamReq
+	cfg.SCTP.StreamReconfiguration = new(true)
+	cfg.SCTP.StreamResetMask = &mask
+	l, err := Listen("sctp4", loopback(), &cfg)
+	must(t, err)
+	defer func() { _ = l.Close() }()
+	if mask&sctp.EnableChangeAssocReq == 0 {
+		t.Fatal("Listen modified the caller's mask")
+	}
+
+	// A peer outside the profile negotiates reconfiguration and asks
+	// to add an outbound stream (RFC 6525 §§5.2.5, 6.1.3, 6.3.4).
+	socket := socketConfig(cfg.SCTP)
+	socket.StreamResetMask = &mask
+	socket.InitMsg = sctp.InitMsg{OutStreams: 2, MaxInStreams: 8}
+	peer, err := socket.Dial(ctx, "sctp4", loopback(), l.Addr().(*sctp.Addr))
+	must(t, err)
+	defer func() { _ = peer.Abort() }()
+	s, err := l.AcceptContext(ctx)
+	must(t, err)
+	defer func() { _ = s.Abort() }()
+	must(t, peer.Subscribe(sctp.EventStreamChange, true))
+	must(t, peer.SetReadDeadline(time.Now().Add(3*time.Second)))
+	must(t, peer.AddStreams(0, 1))
+	var buf [1024]byte
+	for {
+		n, info, err := peer.RecvMsg(buf[:])
+		must(t, err)
+		if !info.Notification || !info.EOR {
+			t.Fatal("expected a complete notification")
+		}
+		event, err := sctp.ParseNotification(buf[:n])
+		must(t, err)
+		if change, ok := event.(*sctp.StreamChange); ok {
+			if !change.Denied {
+				t.Fatalf("stream addition was not denied: %+v", change)
+			}
+			break
+		}
+	}
+	status, err := s.raw.Status()
+	must(t, err)
+	if status.InStreams != s.ConnectionState().InStreams {
+		t.Fatal("inbound stream count changed")
+	}
+}
+
 func TestKernelDial(t *testing.T) {
 	ctx := kernelContext(t)
 	c, s := kernelPair(t, ctx)
@@ -139,6 +204,9 @@ func TestKernelAdopt(t *testing.T) {
 	ctx := kernelContext(t)
 	a, b := configs(t, true, false)
 	cfg := socketConfig(sctp.Config{})
+	// The externally configured association allows additions until adoption.
+	cfg.StreamReconfiguration = new(true)
+	cfg.StreamResetMask = new(sctp.EnableChangeAssocReq | sctp.EnableResetStreamReq)
 	l, err := cfg.Listen("sctp4", loopback())
 	must(t, err)
 	defer func() { _ = l.Close() }()
@@ -149,15 +217,30 @@ func TestKernelAdopt(t *testing.T) {
 	accepted, err := l.AcceptSCTP()
 	must(t, err)
 	defer func() { _ = accepted.Abort() }()
+	must(t, dial.Subscribe(sctp.EventShutdown, false))
 	a.InteropPolicy = InteropStrict
 	if _, err = Client(dial, &a); !errors.Is(err, ErrAuthKeyUnavailable) {
 		t.Fatal(err)
+	}
+	mask, err := dial.StreamResetMask()
+	must(t, err)
+	subscribed, err := dial.Subscribed(sctp.EventShutdown)
+	must(t, err)
+	if mask != *cfg.StreamResetMask || subscribed {
+		t.Fatalf("failed adoption changed socket settings: mask=%v shutdown=%v", mask, subscribed)
 	}
 	a.InteropPolicy = InteropOpenSSLCompat
 	c, err := Client(dial, &a)
 	must(t, err)
 	s, err := Server(accepted, &b)
 	must(t, err)
+	for _, raw := range []*sctp.Conn{dial, accepted} {
+		mask, err := raw.StreamResetMask()
+		must(t, err)
+		if mask != sctp.EnableResetStreamReq {
+			t.Fatalf("adopted stream mask %v", mask)
+		}
+	}
 	connect(t, c, s)
 	checkKernel(t, ctx, c)
 	checkKernel(t, ctx, s)
@@ -276,5 +359,34 @@ func TestKernelRestartRollover(t *testing.T) {
 	}
 	if err = <-client; err == nil {
 		t.Fatal("client opened during restart")
+	}
+}
+
+func TestKernelFatalAlertInFlight(t *testing.T) {
+	ctx := kernelContext(t)
+	c, s := kernelPair(t, ctx)
+	// Leave Nagle enabled. A delayed SACK keeps at least one DATA chunk outstanding.
+	for i := 0; ; i++ {
+		must(t, c.WriteMessage(ctx, Message{Payload: []byte("in flight"), Stream: 1}))
+		status, err := c.raw.Status()
+		must(t, err)
+		if status.Unacked > 0 {
+			break
+		}
+		if i == 15 {
+			t.Fatal("could not establish outstanding DATA")
+		}
+	}
+	c.fail(ErrMalformedRecord)
+	for {
+		_, err := s.ReadMessage(ctx)
+		if err == nil {
+			continue
+		}
+		var alert *AlertError
+		if !errors.As(err, &alert) || !alert.Remote || alert.Level != hs.Fatal || alert.Description != hs.DecodeError {
+			t.Fatalf("expected peer fatal decode_error, got %v", err)
+		}
+		break
 	}
 }

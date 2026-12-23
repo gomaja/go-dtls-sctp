@@ -11,6 +11,7 @@ import (
 )
 
 var ErrUnsupportedExtension = errors.New("unsolicited ServerHello extension")
+var ErrProtocolVersion = errors.New("unsupported DTLS hello version")
 var ErrDecode = errors.New("invalid DTLS handshake encoding")
 var ErrNegotiation = errors.New("unacceptable DTLS handshake parameters")
 

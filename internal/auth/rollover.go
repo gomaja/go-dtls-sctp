@@ -75,8 +75,13 @@ func (s *State) Switch(ctx context.Context, b Barrier, ccs []byte, protect func(
 	if err = b.WaitSenderDry(ctx); err != nil {
 		return err
 	}
-	if err = send(ctx, b, ccs); err != nil {
+	n, err := b.SendControl(ctx, ccs)
+	s.ccsSent = n == len(ccs)
+	if err != nil {
 		return err
+	}
+	if !s.ccsSent {
+		return io.ErrShortWrite
 	}
 	if err = b.SetActiveAuthKey(1); err != nil {
 		return err

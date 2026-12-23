@@ -47,15 +47,26 @@ func (h Header) valid() bool {
 
 // Marshal encodes a header with the exact declared payload.
 func (h Header) Marshal(fragment []byte) ([]byte, error) {
-	if !h.valid() || len(fragment) != int(h.Length) {
+	if len(fragment) != int(h.Length) {
 		return nil, ErrRecord
 	}
-	b := make([]byte, HeaderSize+len(fragment))
+	b, err := h.Buffer()
+	if err != nil {
+		return nil, err
+	}
+	return append(b, fragment...), nil
+}
+
+// Buffer encodes the header and reserves space for the declared fragment.
+func (h Header) Buffer() ([]byte, error) {
+	if !h.valid() {
+		return nil, ErrRecord
+	}
+	b := make([]byte, HeaderSize, HeaderSize+int(h.Length))
 	b[0] = h.Type
 	binary.BigEndian.PutUint16(b[1:], h.Version)
 	binary.BigEndian.PutUint64(b[3:], uint64(h.Epoch)<<48|h.Sequence)
 	binary.BigEndian.PutUint16(b[11:], h.Length)
-	copy(b[HeaderSize:], fragment)
 	return b, nil
 }
 
@@ -95,8 +106,13 @@ func Receive(raw []byte, d Delivery, epoch uint16, initialHello bool) (Header, [
 	}
 	if h.Version != VersionDTLS12 {
 		fs, err := ParseFragments(p)
-		if !initialHello || err != nil || len(fs) != 1 || (fs[0].Type != 1 && fs[0].Type != 3) {
+		if !initialHello || err != nil || (fs[0].Type != 1 && fs[0].Type != 3) {
 			return Header{}, nil, ErrRecord
+		}
+		for _, f := range fs {
+			if f.Sequence != 0 || f.Type != fs[0].Type || f.Length != fs[0].Length {
+				return Header{}, nil, ErrRecord
+			}
 		}
 	}
 	return h, p, nil

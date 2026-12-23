@@ -40,6 +40,7 @@ type State struct {
 	policy   Policy
 	peer     PeerAuthEvidence
 	verified bool
+	ccsSent  bool
 	admitted bool
 }
 
@@ -55,6 +56,8 @@ func New(policy Policy, canAttribute bool) (*State, error) {
 	return &State{policy: policy, admitted: true}, nil
 }
 
+// CCSSent survives a failed activation, retirement or barrier release.
+func (s *State) CCSSent() bool                          { return s.ccsSent }
 func (s *State) Phase() Phase                           { return s.phase }
 func (s *State) PeerFinished() (PeerAuthEvidence, bool) { return s.peer, s.verified }
 

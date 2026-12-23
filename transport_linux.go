@@ -14,6 +14,10 @@ import (
 
 type linuxTransport struct{ *sctp.Conn }
 
+func (t linuxTransport) subscribeSenderDry() error {
+	return t.Subscribe(sctp.EventSenderDry, true)
+}
+
 func (t linuxTransport) BeginSendBarrier(ctx context.Context) (sendBarrier, error) {
 	b, err := t.Conn.BeginSendBarrier(ctx)
 	if err != nil {
@@ -43,6 +47,13 @@ func socketConfig(s sctp.Config) sctp.Config {
 	s.Authentication = new(true)
 	s.HMACIdentifiers = []sctp.HMACID{sctp.HMACSHA256, sctp.HMACSHA1}
 	s.AuthChunks = []uint8{0, 0xc0}
+	// Admission snapshots both stream counts. Keep reset support but
+	// disable additions in both directions (RFC 6525 §§5.2.5–5.2.6, 6.3.1).
+	var mask sctp.StreamResetMask
+	if s.StreamResetMask != nil {
+		mask = *s.StreamResetMask &^ sctp.EnableChangeAssocReq
+	}
+	s.StreamResetMask = &mask
 	s.MessageInterleaving = false
 	s.FragmentsDisabled = new(false)
 	s.ReadBuffer, s.WriteBuffer = new(256<<10), new(256<<10)
@@ -82,6 +93,10 @@ func Listen(network string, laddr *sctp.Addr, cfg *Config) (*Listener, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Linux RCVINFO has no per-message AUTH key ID (RFC 6458 §5.3.5).
+	if conf.InteropPolicy.RequirePeerFinishedNewAuthKey() {
+		return nil, ErrAuthKeyUnavailable
+	}
 	socket := socketConfig(conf.SCTP)
 	raw, err := socket.Listen(network, laddr)
 	if err != nil {
@@ -103,6 +118,22 @@ func adopt(raw *sctp.Conn, cfg *Config, client bool) (*Conn, error) {
 	}
 	if raw == nil {
 		return nil, ErrInvalidConfig
+	}
+	// As in Listen, reject strict mode before changing caller-owned
+	// stream capabilities or notification subscriptions.
+	if conf.InteropPolicy.RequirePeerFinishedNewAuthKey() {
+		return nil, ErrAuthKeyUnavailable
+	}
+	// A caller-created association bypasses socketConfig. Freeze the
+	// counts before Status reads them (RFC 6525 §6.3.1).
+	mask, err := raw.StreamResetMask()
+	if err != nil {
+		return nil, err
+	}
+	if mask&sctp.EnableChangeAssocReq != 0 {
+		if err = raw.SetStreamResetMask(mask &^ sctp.EnableChangeAssocReq); err != nil {
+			return nil, err
+		}
 	}
 	for _, event := range notifications {
 		if err = raw.Subscribe(event, true); err != nil {

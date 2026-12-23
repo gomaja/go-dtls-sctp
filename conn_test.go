@@ -25,8 +25,10 @@ func exercise(t *testing.T, c, s *Conn) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
 	defer cancel()
+	// RFC 6083 §4.3. Application PPIDs are independent of the control PPID.
+	ppids := [...]uint32{0, 0x89abcdef, 47, 42, 0xffffffff, 7}
 	for i, n := range []int{0, 1, 16383, 257, 16384, 16385} {
-		m := Message{bytes.Repeat([]byte{byte(i)}, n), uint16(i%3 + 1), 47, i%2 == 1}
+		m := Message{bytes.Repeat([]byte{byte(i)}, n), uint16(i%3 + 1), ppids[i], i%2 == 1}
 		err := c.WriteMessage(ctx, m)
 		if n > MaxPlaintext {
 			if !errors.Is(err, ErrMessageTooLarge) {
@@ -37,7 +39,7 @@ func exercise(t *testing.T, c, s *Conn) {
 		must(t, err)
 		got, err := s.ReadMessage(ctx)
 		must(t, err)
-		if got.Stream != m.Stream || got.PPID != 47 || got.Unordered != m.Unordered || !bytes.Equal(got.Payload, m.Payload) {
+		if got.Stream != m.Stream || got.PPID != m.PPID || got.Unordered != m.Unordered || !bytes.Equal(got.Payload, m.Payload) {
 			t.Fatal("message mismatch", i)
 		}
 	}

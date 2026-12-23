@@ -293,3 +293,33 @@ func TestSignatures(t *testing.T) {
 		t.Fatal("unsupported suite")
 	}
 }
+
+func TestRecordBufferOwnership(t *testing.T) {
+	a, err := NewRecordAEAD(make([]byte, 16), make([]byte, 4))
+	if err != nil {
+		t.Fatal(err)
+	}
+	plain := []byte("borrowed plaintext")
+	h := record.Header{Type: record.ApplicationData, Version: record.VersionDTLS12, Epoch: 1, Length: uint16(len(plain) + Overhead)}
+	header, err := h.Buffer()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := a.Seal(header, h.Epoch, h.Sequence, h.Type, h.Version, plain)
+	if err != nil || &raw[0] != &header[0] || string(plain) != "borrowed plaintext" {
+		t.Fatal("seal reallocated or modified input", err)
+	}
+	got, fragment, err := record.Parse(raw)
+	if err != nil || got != h {
+		t.Fatal(got, err)
+	}
+	bad := bytes.Clone(fragment)
+	bad[len(bad)-1] ^= 1
+	if out, err := a.OpenInPlace(h, bad); err != ErrAuthentication || out != nil {
+		t.Fatal("unauthenticated output", err)
+	}
+	out, err := a.OpenInPlace(h, fragment)
+	if err != nil || !bytes.Equal(out, plain) || &out[0] != &fragment[8] || cap(out) != len(out) {
+		t.Fatal("unexpected plaintext storage", err)
+	}
+}

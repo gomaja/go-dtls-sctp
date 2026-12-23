@@ -10,8 +10,10 @@ import (
 	"slices"
 	"sync"
 	"syscall"
+	"time"
 
 	"github.com/gomaja/go-dtls-sctp/internal/auth"
+	hs "github.com/gomaja/go-dtls-sctp/internal/handshake"
 	"github.com/gomaja/go-dtls-sctp/internal/record"
 	"github.com/gomaja/go-sctp"
 )
@@ -31,7 +33,7 @@ type receiver struct {
 	initial bool
 }
 
-func notification(p []byte) error {
+func (c *Conn) notification(p []byte) error {
 	n, err := sctp.ParseNotification(p)
 	if err != nil {
 		return ErrMalformedRecord
@@ -43,6 +45,11 @@ func notification(p []byte) error {
 		}
 		if v.State != sctp.AssocCommUp && v.State != sctp.AssocShutdownComplete {
 			return ErrTruncated
+		}
+	case *sctp.SenderDry:
+		select {
+		case c.senderDry <- struct{}{}:
+		default:
 		}
 	case *sctp.AuthEvent:
 		if v.Indication == sctp.AuthNoAuth {
@@ -74,7 +81,7 @@ func (r *receiver) classifyFailure(cause error) error {
 		if n <= 0 || n > len(r.buf) {
 			return cause
 		}
-		if i.Notification && i.EOR && errors.Is(notification(r.buf[:n]), ErrAssociationRestart) {
+		if i.Notification && i.EOR && errors.Is(c.notification(r.buf[:n]), ErrAssociationRestart) {
 			return c.check(ErrAssociationRestart)
 		}
 		if count >= budget {
@@ -116,7 +123,7 @@ func (r *receiver) read(try bool) (packet, error) {
 			if !i.EOR {
 				return packet{}, ErrMalformedRecord
 			}
-			if err = notification(r.buf[r.used : r.used+n]); err != nil {
+			if err = c.notification(r.buf[r.used : r.used+n]); err != nil {
 				if errors.Is(err, ErrTruncated) {
 					err = r.classifyFailure(err)
 				}
@@ -153,7 +160,21 @@ func (r *receiver) read(try bool) (packet, error) {
 		if err != nil {
 			return packet{}, ErrMalformedRecord
 		}
-		r.initial = false
+		// Only the initial record framing is flexible for ClientHello
+		// (RFC 8996 §§4 and 5) and HelloVerifyRequest (RFC 6347 §4.2.1).
+		// Reassembly checks offsets and the hello parser checks negotiation.
+		if r.initial {
+			r.initial = false
+			if h.Type == record.Handshake && h.Epoch == 0 {
+				fs, err := record.ParseFragments(p)
+				if err != nil {
+					return packet{}, ErrMalformedRecord
+				}
+				last := fs[len(fs)-1]
+				r.initial = last.Sequence == 0 && (last.Type == hs.TypeClientHello || last.Type == hs.TypeHelloVerifyRequest) &&
+					int(last.Offset)+len(last.Data) < int(last.Length)
+			}
+		}
 		item := packet{h: h, msg: Message{Payload: slices.Clone(p), Stream: first.Stream, PPID: first.PPID, Unordered: first.Unordered}}
 		if source, ok := c.raw.(attribution); ok {
 			item.evidence = source.peerAuth(r.first)
@@ -256,8 +277,6 @@ func (c *Conn) pump() {
 	q.mu.Unlock()
 }
 
-// RFC 6083 §§4.7, 4.9. Drain before publishing CCS or an alert. Attach
-// the close boundary to the last record so it needs no extra queue slot.
 func (c *Conn) receiveLoop() error {
 	r := receiver{c: c, initial: true}
 	for {
@@ -266,56 +285,93 @@ func (c *Conn) receiveLoop() error {
 			return err
 		}
 		if p.h.Type == record.ChangeCipherSpec || p.h.Type == record.Alert {
-			var batch []packet
-			batch, err = r.drain(p)
-			if err != nil && err != io.EOF {
+			if err = r.drain(p); err != nil {
 				return err
 			}
-			for _, item := range batch {
-				if !c.post(p) {
-					return c.check(nil)
-				}
-				p = item
-			}
-			p.boundary = true
-		}
-		if !c.post(p) {
+		} else if !c.post(p) {
 			return c.check(nil)
-		}
-		if err != nil {
-			return err
 		}
 	}
 }
 
-func (r *receiver) drain(candidate packet) ([]packet, error) {
-	var batch []packet
+// RFC 6083 §§4.7, 4.9. Only a complete drain can mark the close
+// boundary. The dispatcher can act on a fatal alert before that point.
+func (r *receiver) drain(candidate packet) error {
+	batch := []packet{candidate}
+	throughAlert := 0
+	if candidate.h.Type == record.Alert {
+		throughAlert = 1
+	}
+	publish := func(n int) error {
+		for _, item := range batch[:n] {
+			if !r.c.post(item) {
+				return r.c.check(nil)
+			}
+		}
+		batch = batch[n:]
+		throughAlert = 0
+		return nil
+	}
 	l := r.c.cfg.Limits
 	var used occupancy
-	for {
+	timeout := r.c.cfg.ShutdownTimeout
+	if candidate.h.Type == record.ChangeCipherSpec && !r.c.state.Load().HandshakeComplete {
+		timeout = r.c.cfg.HandshakeTimeout
+	}
+	deadline := time.Now().Add(timeout)
+	var timer *time.Timer
+	for count := 0; ; count++ {
 		p, err := r.read(true)
-		if errors.Is(err, syscall.EAGAIN) {
-			return batch, nil
-		}
-		if err != nil {
-			return batch, err
-		}
-		if len(batch) >= l.MaxDrainMessages {
-			return nil, limit("drain", l.MaxDrainMessages, len(batch)+1)
-		}
-		if !used.add(p, l) {
-			return nil, ErrLimitExceeded
-		}
-		// There are no outstanding epoch-zero application messages in a full
-		// initial handshake. A second CCS cannot start another epoch.
-		if candidate.h.Type == record.ChangeCipherSpec && p.h.Epoch == 0 {
-			if p.h.Type == record.Alert {
-				return nil, remoteAlert(p.msg.Payload)
+		for errors.Is(err, syscall.EAGAIN) && r.used != 0 {
+			// RFC 6458 §9.13. Publish in FIFO order before waiting for EOR.
+			// Keep the original deadline and budgets across every EAGAIN.
+			if err = publish(throughAlert); err != nil {
+				return err
 			}
-			return nil, ErrUnexpectedMessage
+			if timer == nil {
+				timer = time.AfterFunc(time.Until(deadline), func() {
+					_ = r.c.terminate(ErrTruncated)
+				})
+				defer timer.Stop()
+			}
+			p, err = r.read(false)
 		}
-		r.c.stats.drained.Add(1)
-		batch = append(batch, p)
+		if errors.Is(err, syscall.EAGAIN) || err == io.EOF {
+			batch[len(batch)-1].boundary = true
+			if postErr := publish(len(batch)); postErr != nil {
+				return postErr
+			}
+			if err == io.EOF {
+				return io.EOF
+			}
+			return nil
+		}
+		switch {
+		case err != nil:
+		case count >= l.MaxDrainMessages:
+			err = limit("drain", l.MaxDrainMessages, count+1)
+		case !used.add(p, l):
+			err = ErrLimitExceeded
+		case candidate.h.Type == record.ChangeCipherSpec && p.h.Epoch == 0:
+			// No outstanding epoch-zero application data in a full handshake.
+			if p.h.Type == record.Alert {
+				err = remoteAlert(p.msg.Payload)
+			} else {
+				err = ErrUnexpectedMessage
+			}
+		default:
+			r.c.stats.drained.Add(1)
+			batch = append(batch, p)
+			if p.h.Type == record.Alert {
+				throughAlert = len(batch)
+			}
+			continue
+		}
+		// A queued ABORT or COMM_LOST must not replace the peer's alert.
+		if postErr := publish(throughAlert); postErr != nil {
+			return postErr
+		}
+		return err
 	}
 }
 
@@ -362,7 +418,7 @@ func (c *Conn) open(p packet) (Message, error) {
 	if c.received[1] > c.cfg.Limits.MaxRecordsPerEpoch {
 		return Message{}, ErrKeyExhausted
 	}
-	plain, err := a.Open(nil, 1, p.h.Sequence, p.h.Type, p.h.Version, p.msg.Payload)
+	plain, err := a.OpenInPlace(p.h, p.msg.Payload)
 	if err != nil {
 		c.stats.decrypt.Add(1)
 		return Message{}, err

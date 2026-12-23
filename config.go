@@ -73,7 +73,7 @@ type Config struct {
 	// Context method returns nil because crypto/tls keeps that field private.
 	GetClientCertificate func(*tls.CertificateRequestInfo) (*tls.Certificate, error)
 	// GetClientCertificateContext takes precedence. Its first argument is
-	// canceled on handshake completion, timeout or parent cancellation.
+	// canceled on handshake completion, connection termination, timeout or parent cancellation.
 	GetClientCertificateContext       func(context.Context, *tls.CertificateRequestInfo) (*tls.Certificate, error)
 	RootCAs, ClientCAs                *x509.CertPool
 	ServerName                        string
