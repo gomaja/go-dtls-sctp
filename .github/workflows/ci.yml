@@ -92,7 +92,7 @@ jobs:
           sleep 1
           kill -INT "$pid"
           wait "$pid"
-          tshark -n -r /tmp/dial.pcap -T jsonraw -j frame | python3 /check-sctp.py
+          tshark -n -r /tmp/dial.pcap -T jsonraw -j 'frame ip' | python3 /check-sctp.py
           /kernel.test -test.v -test.run '^TestKernel' -test.count=3 -test.timeout=180s
           /kernel-race.test -test.v -test.run '^TestKernel' -test.count=1 -test.timeout=180s
           CHECK

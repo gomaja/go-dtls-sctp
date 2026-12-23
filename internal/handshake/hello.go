@@ -72,14 +72,14 @@ func (c ClientHello) Marshal() ([]byte, error) {
 // Check the negotiated field independently of the record framing.
 // RFC 9846 Appendices E.1 and E.2 (verified Erratum 9040).
 func helloVersion(r *reader) error {
-	switch r.num(2) {
-	case record.VersionDTLS12:
-		return nil
-	case record.VersionDTLS10:
-		return ErrProtocolVersion
-	default:
+	v := r.num(2)
+	if r.bad {
 		return ErrDecode
 	}
+	if v != record.VersionDTLS12 {
+		return ErrProtocolVersion
+	}
+	return nil
 }
 
 func ParseClientHello(b []byte) (ClientHello, error) {

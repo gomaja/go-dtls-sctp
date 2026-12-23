@@ -99,7 +99,9 @@ func (c *Conn) handshake(parent context.Context) {
 		// RFC 6083 §§4.7–4.8. Once CCS is on the wire, the old
 		// epoch cannot carry even a fatal alert.
 		if c.keys.CCSSent() && c.tx.Load() == nil {
-			c.stats.protocol.Add(1)
+			if c.terminal.Load() == nil {
+				c.stats.protocol.Add(1)
+			}
 			_ = c.terminate(err)
 			return
 		}
