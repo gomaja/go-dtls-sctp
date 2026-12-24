@@ -207,3 +207,20 @@ func TestRequestReassemblyBounds(t *testing.T) {
 		})
 	}
 }
+
+func TestParseBoundsFragment(t *testing.T) {
+	h := Header{ApplicationData, VersionDTLS12, 1, 1, 1}
+	raw, err := h.Marshal([]byte{42})
+	if err != nil {
+		t.Fatal(err)
+	}
+	n := len(raw)
+	raw = append(raw, 99)
+	_, p, err := Parse(raw[:n])
+	if err != nil || len(p) != cap(p) {
+		t.Fatalf("fragment length %d capacity %d: %v", len(p), cap(p), err)
+	}
+	if v := append(p, 0); v[0] != 42 || raw[n] != 99 {
+		t.Fatal("append overwrote the next record")
+	}
+}

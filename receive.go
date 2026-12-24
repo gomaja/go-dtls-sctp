@@ -151,13 +151,9 @@ func (r *receiver) read(try bool) (packet, error) {
 		}
 		raw := r.buf[:r.used]
 		r.used = 0
-		h, _, err := record.Parse(raw)
-		if err != nil || h.Epoch > 1 {
-			return packet{}, ErrMalformedRecord
-		}
 		d := record.Delivery{HasRcv: true, EOR: true, Stream: first.Stream, Unordered: first.Unordered, InboundStreams: c.state.Load().InStreams}
-		h, p, err := record.Receive(raw, d, h.Epoch, r.initial)
-		if err != nil {
+		h, p, err := record.ParseDelivery(raw, d, r.initial)
+		if err != nil || h.Epoch > 1 {
 			return packet{}, ErrMalformedRecord
 		}
 		// Only the initial record framing is flexible for ClientHello

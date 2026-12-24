@@ -47,7 +47,11 @@ func (c *Conn) dispatch(f *hs.Flight) {
 				case alert.Description == hs.CloseNotify && !draining:
 					draining = true
 					c.peerClosing.Store(true)
-				case alert.Description != hs.NoRenegotiation:
+				case alert.Description == hs.UserCanceled, alert.Description == hs.NoRenegotiation:
+					// A user_canceled warning can precede close_notify.
+					// Keep reading until the RFC 6083 §4.9 drain completes
+					// (historical RFC 5246 §7.2.2, see also RFC 9846 §6.1).
+				default:
 					err = ErrUnexpectedMessage
 				}
 			}
@@ -123,6 +127,10 @@ func (c *Conn) alert(a hs.Alert) error {
 }
 
 func (c *Conn) fail(err error) {
+	c.failContext(c.lifetime, err)
+}
+
+func (c *Conn) failContext(parent context.Context, err error) {
 	if c.terminal.Load() != nil {
 		return
 	}
@@ -154,7 +162,7 @@ func (c *Conn) fail(err error) {
 		case errors.As(err, new(x509.CertificateInvalidError)), errors.As(err, new(x509.HostnameError)):
 			code = hs.BadCertificate
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), min(c.cfg.ShutdownTimeout, time.Second))
+		ctx, cancel := context.WithTimeout(parent, min(c.cfg.ShutdownTimeout, time.Second))
 		defer cancel()
 		if c.lock(ctx) == nil {
 			defer c.unlock() // Retain ownership through terminate, even on send failure.

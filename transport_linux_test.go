@@ -36,6 +36,11 @@ func loopback() *sctp.Addr { return &sctp.Addr{IPs: []netip.Addr{netip.MustParse
 func kernelPair(t *testing.T, ctx context.Context) (*Conn, *Conn) {
 	t.Helper()
 	a, b := configs(t, false, false)
+	return kernelPairWithConfigs(t, ctx, a, b)
+}
+
+func kernelPairWithConfigs(t testing.TB, ctx context.Context, a, b Config) (*Conn, *Conn) {
+	t.Helper()
 	l, err := Listen("sctp4", loopback(), &b)
 	must(t, err)
 	t.Cleanup(func() { _ = l.Close() })

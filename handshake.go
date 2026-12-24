@@ -36,11 +36,14 @@ type exchange struct {
 	earlyBytes        int
 }
 
-// HandshakeContext initiates the handshake once. The first caller controls
-// its lifetime. Later callers may independently stop waiting.
+// HandshakeContext initiates the handshake once. The first caller with a
+// live context controls its lifetime. Later callers can stop waiting.
 func (c *Conn) HandshakeContext(ctx context.Context) error {
 	err := c.check(nil)
 	if err == nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		c.start.Do(func() {
 			if c.events != nil {
 				go c.observe()
@@ -105,7 +108,8 @@ func (c *Conn) handshake(parent context.Context) {
 			_ = c.terminate(err)
 			return
 		}
-		c.fail(err)
+		stop() // ctx bounds the alert, so err stays the terminal cause.
+		c.failContext(ctx, err)
 		return
 	}
 	if !stop() || ctx.Err() != nil {
@@ -263,7 +267,7 @@ func logSecret(w io.Writer, random [32]byte, master []byte) error {
 	return err
 }
 
-// RFC 6083 §4.8 and RFC 5705 §4. Install the exporter synchronously
+// RFC 6083 §4.8 and RFC 5705 §4 (Erratum 4395). Install the exporter synchronously
 // at the ClientKeyExchange transcript boundary, before CertificateVerify.
 func (x *exchange) derive(k *ecdh.PrivateKey, peer []byte) error {
 	pre, err := cipher.SharedSecret(k, x.snapshot.Curve, peer)

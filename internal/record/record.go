@@ -71,7 +71,7 @@ func (h Header) Buffer() ([]byte, error) {
 }
 
 // Parse accepts one complete SCTP user message (RFC 6083 §4.1).
-// The returned fragment aliases raw.
+// The returned fragment borrows raw, with capacity limited to this record.
 func Parse(raw []byte) (Header, []byte, error) {
 	if len(raw) < HeaderSize {
 		return Header{}, nil, ErrRecord
@@ -85,7 +85,7 @@ func Parse(raw []byte) (Header, []byte, error) {
 	if !h.valid() || len(raw) != HeaderSize+int(h.Length) {
 		return Header{}, nil, ErrRecord
 	}
-	return h, raw[HeaderSize:], nil
+	return h, raw[HeaderSize:len(raw):len(raw)], nil
 }
 
 // Delivery contains the transport facts needed before record dispatch.
@@ -94,14 +94,24 @@ type Delivery struct {
 	Stream, InboundStreams uint16
 }
 
-// Receive leaves PPID and application stream ordering with the caller.
-// RFC 6083 §§3.3, 4.3–4.4 prohibit a cross-stream replay window.
+// Receive checks delivery when the caller already knows the expected epoch.
 func Receive(raw []byte, d Delivery, epoch uint16, initialHello bool) (Header, []byte, error) {
+	h, p, err := ParseDelivery(raw, d, initialHello)
+	if err != nil || h.Epoch != epoch {
+		return Header{}, nil, ErrRecord
+	}
+	return h, p, nil
+}
+
+// ParseDelivery leaves epoch transitions to the handshake owner. The pump
+// can receive a new epoch on another stream before Finished (RFC 6083
+// §§3.3, 4.3–4.4, 4.7).
+func ParseDelivery(raw []byte, d Delivery, initialHello bool) (Header, []byte, error) {
 	if !d.HasRcv || !d.EOR || d.Stream >= d.InboundStreams {
 		return Header{}, nil, ErrRecord
 	}
 	h, p, err := Parse(raw)
-	if err != nil || h.Epoch != epoch || (h.Type != ApplicationData && (d.Stream != 0 || d.Unordered)) {
+	if err != nil || (h.Type != ApplicationData && (d.Stream != 0 || d.Unordered)) {
 		return Header{}, nil, ErrRecord
 	}
 	if h.Version != VersionDTLS12 {
